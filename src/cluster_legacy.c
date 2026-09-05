@@ -142,6 +142,7 @@ int auxReplicaPriorityPresent(clusterNode *n);
 static void clusterBuildMessageHdrLight(clusterMsgLight *hdr, int type, size_t msglen);
 static void clusterBuildMessageHdr(clusterMsg *hdr, int type, size_t msglen);
 int freeClusterLink(clusterLink *link);
+static void freeClusterLinkOnRecvBufLimitReached(clusterLink *link, size_t rcvbuf_size);
 int verifyClusterNodeId(const char *name, int length);
 sds clusterEncodeOpenSlotsAuxField(int rdbflags);
 int clusterDecodeOpenSlotsAuxField(int rdbflags, sds s);
@@ -4867,6 +4868,17 @@ static int clusterDrainCompletePackets(clusterLink *link) {
     return 1;
 }
 
+/* Saturates so a wrap-around cannot defeat the limit check on 32-bit builds. */
+static size_t clusterRcvbufGrowthSize(size_t required) {
+    if (required >= SIZE_MAX / 2) return SIZE_MAX;
+    return required < RCVBUF_MAX_PREALLOC ? required * 2 : required + RCVBUF_MAX_PREALLOC;
+}
+
+static int clusterRcvbufExceedsLimit(size_t new_rcvbuf_alloc) {
+    return server.cluster_link_recvbuf_limit_bytes != 0 &&
+           new_rcvbuf_alloc > server.cluster_link_recvbuf_limit_bytes;
+}
+
 static void clusterShrinkRcvbuf(clusterLink *link) {
     /* Shrink around any leftover partial packet, plus headroom. Requiring an
      * empty buffer would pin a busy link at its high-water mark. */
@@ -5130,9 +5142,13 @@ void clusterReadHandler(connection *conn) {
             size_t unused = link->rcvbuf_alloc - link->rcvbuf_len;
             if ((size_t)nread > unused) {
                 size_t required = link->rcvbuf_len + nread;
+                size_t new_rcvbuf_alloc = clusterRcvbufGrowthSize(required);
+                if (clusterRcvbufExceedsLimit(new_rcvbuf_alloc)) {
+                    freeClusterLinkOnRecvBufLimitReached(link, new_rcvbuf_alloc);
+                    return;
+                }
                 size_t prev_rcvbuf_alloc = link->rcvbuf_alloc;
-                /* If less than 1mb, grow to twice the needed size, if larger grow by 1mb. */
-                link->rcvbuf_alloc = required < RCVBUF_MAX_PREALLOC ? required * 2 : required + RCVBUF_MAX_PREALLOC;
+                link->rcvbuf_alloc = new_rcvbuf_alloc;
                 link->rcvbuf = zrealloc(link->rcvbuf, link->rcvbuf_alloc);
                 server.stat_cluster_links_memory += link->rcvbuf_alloc - prev_rcvbuf_alloc;
             }
@@ -6732,19 +6748,45 @@ static int clusterNodeCronHandleReconnect(clusterNode *node, mstime_t now, long 
     return 0;
 }
 
+/* Format the peer address of a link for log messages. */
+static void formatLinkPeer(clusterLink *link, char *buf, size_t len) {
+    if (connFormatAddr(link->conn, buf, len, 1) == -1) {
+        snprintf(buf, len, "<unknown>");
+    }
+}
+
+static void clusterLinkEvictOnBufferLimit(clusterLink *link, const char *buffer_name, size_t size, unsigned long long limit) {
+    char peer[CONN_ADDR_STR_LEN];
+    formatLinkPeer(link, peer, sizeof(peer));
+    serverLog(LL_WARNING, "Freeing cluster link(%s node %.40s (%s), peer %s, %s: %zu bytes (limit: %llu))",
+              link->inbound ? "from" : "to", clusterLinkGetNodeName(link), clusterLinkGetHumanNodeName(link), peer,
+              buffer_name, size, limit);
+    freeClusterLink(link);
+    server.cluster->stat_cluster_links_buffer_limit_exceeded++;
+}
+
+/* rcvbuf_size is the link's current buffer allocation, or the size it would
+ * need after the pending read. */
+static void freeClusterLinkOnRecvBufLimitReached(clusterLink *link, size_t rcvbuf_size) {
+    clusterLinkEvictOnBufferLimit(link, "receive buffer", rcvbuf_size, server.cluster_link_recvbuf_limit_bytes);
+}
+
 static void freeClusterLinkOnBufferLimitReached(clusterLink *link) {
-    if (link == NULL || server.cluster_link_msg_queue_limit_bytes == 0) {
+    if (link == NULL) {
         return;
     }
 
-    unsigned long long mem_link = link->send_msg_queue_mem;
-    if (mem_link > server.cluster_link_msg_queue_limit_bytes) {
-        serverLog(LL_WARNING,
-                  "Freeing cluster link(%s node %.40s (%s), used memory: %llu) due to "
-                  "exceeding send buffer memory limit.",
-                  link->inbound ? "from" : "to", clusterLinkGetNodeName(link), clusterLinkGetHumanNodeName(link), mem_link);
-        freeClusterLink(link);
-        server.cluster->stat_cluster_links_buffer_limit_exceeded++;
+    if (server.cluster_link_msg_queue_limit_bytes != 0 &&
+        link->send_msg_queue_mem > server.cluster_link_msg_queue_limit_bytes) {
+        clusterLinkEvictOnBufferLimit(link, "send buffer", link->send_msg_queue_mem,
+                                      server.cluster_link_msg_queue_limit_bytes);
+        return;
+    }
+
+    /* Node-less inbound links are enforced at growth time; skip links with a
+     * read job in flight since their buffer is owned by the I/O thread. */
+    if (link->io_read_state == CLUSTER_LINK_IO_IDLE && clusterRcvbufExceedsLimit(link->rcvbuf_alloc)) {
+        freeClusterLinkOnRecvBufLimitReached(link, link->rcvbuf_alloc);
     }
 }
 
@@ -6753,7 +6795,8 @@ void testOnlyFreeClusterLinkOnBufferLimitReached(clusterLink *link) {
     freeClusterLinkOnBufferLimitReached(link);
 }
 
-/* Free a link to a node if its buffer size exceeded limit. */
+/* Free a node's outbound or inbound links whose send or receive buffer
+ * exceeded the configured limits. */
 static void clusterNodeCronFreeLinkOnBufferLimitReached(clusterNode *node) {
     freeClusterLinkOnBufferLimitReached(node->link);
     freeClusterLinkOnBufferLimitReached(node->inbound_link);
@@ -6800,8 +6843,9 @@ void clusterCron(void) {
     long long cluster_node_conn_attempts = maxConnectionAttemptsPerCron();
     while ((de = dictNext(di)) != NULL) {
         clusterNode *node = dictGetVal(de);
-        /* We free the inbound or outbound link to the node if the link has an
-         * oversized message send queue and immediately try reconnecting. */
+        /* We free the inbound or outbound link to the node if the link has
+         * an oversized message send queue or receive buffer, and immediately
+         * try reconnecting. */
         clusterNodeCronFreeLinkOnBufferLimitReached(node);
         /* The protocol is that function(s) below return non-zero if the node was
          * terminated.
@@ -9255,8 +9299,13 @@ void clusterReadJob(clusterLink *link) {
         /* Ensure at least some space in rcvbuf. */
         size_t rcvbuf_len = link->rcvbuf_len;
         if (rcvbuf_len == link->rcvbuf_alloc) {
-            size_t required = link->rcvbuf_alloc + 1;
-            link->rcvbuf_alloc = required < RCVBUF_MAX_PREALLOC ? required * 2 : required + RCVBUF_MAX_PREALLOC;
+            size_t new_rcvbuf_alloc = clusterRcvbufGrowthSize(link->rcvbuf_alloc + 1);
+            if (clusterRcvbufExceedsLimit(new_rcvbuf_alloc)) {
+                link->io_rcvbuf_breach_size = new_rcvbuf_alloc;
+                result = CLUSTER_IO_RCVBUF_LIMIT;
+                break;
+            }
+            link->rcvbuf_alloc = new_rcvbuf_alloc;
             link->rcvbuf = zrealloc(link->rcvbuf, link->rcvbuf_alloc);
         }
 
@@ -9298,8 +9347,8 @@ void clusterReadJob(clusterLink *link) {
         link->io_complete_bytes = complete_bytes;
         link->io_complete_packets = complete_packets;
 
-        /* If framing found a protocol error, that takes priority. */
-        if (frame_result != CLUSTER_IO_OK) {
+        /* A limit breach takes precedence over a framing protocol error. */
+        if (frame_result != CLUSTER_IO_OK && result != CLUSTER_IO_RCVBUF_LIMIT) {
             result = frame_result;
         }
     }
@@ -9435,6 +9484,14 @@ void clusterHandleReadCompletion(clusterLink *link) {
                   link->inbound ? "inbound" : "outbound",
                   clusterLinkGetHumanNodeName(link));
         freeClusterLink(link);
+        return;
+    }
+
+    if (result == CLUSTER_IO_RCVBUF_LIMIT) {
+        if (link->io_complete_bytes > 0) {
+            if (!clusterDrainCompletePackets(link)) return;
+        }
+        freeClusterLinkOnRecvBufLimitReached(link, link->io_rcvbuf_breach_size);
         return;
     }
 

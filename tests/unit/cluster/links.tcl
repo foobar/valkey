@@ -313,3 +313,48 @@ start_cluster 3 0 {tags {external:skip cluster network}} {
         }
     }
 }
+
+# Test cluster-link-recvbuf-limit with a raw bus connection
+start_cluster 1 0 {tags {external:skip cluster network tls:skip}} {
+    test "Cluster link is freed when receive buffer exceeds cluster-link-recvbuf-limit" {
+        set base_port [srv 0 port]
+        set cluster_port [expr {$base_port + 10000}]
+
+        # A single-node cluster has no peer links, so the limit below applies
+        # to the one inbound link opened against the bus port.
+        R 0 CONFIG SET cluster-link-recvbuf-limit [expr {2*1024*1024}]
+        assert {[CI 0 total_cluster_links_buffer_limit_exceeded] eq 0}
+
+        # Send a 16-byte bus header claiming totlen = 0xFFFFFFFE and stream
+        # filler without ever completing the packet. The link's own receive
+        # buffer grows with every byte until it exceeds the limit.
+        set hdr "RCmb"
+        append hdr [binary format I 4294967294] ;# totlen = 0xFFFFFFFE
+        append hdr [binary format S 1] ;# ver
+        append hdr [binary format S $base_port] ;# port
+        append hdr [binary format S 0] ;# type = PING
+        append hdr [binary format S 0] ;# count
+
+        set sock [socket 127.0.0.1 $cluster_port]
+        fconfigure $sock -translation binary -buffering none -blocking 1
+        puts -nonewline $sock $hdr
+        flush $sock
+
+        # Stream filler until the server drops the link, which may surface as
+        # a write error.
+        set chunk [string repeat "A" 65536]
+        set stream_err ""
+        wait_for_condition 100 0 {
+            [catch {puts -nonewline $sock $chunk; flush $sock} stream_err] != 0 ||
+            ([catch {after 100} e] == 0 && [CI 0 total_cluster_links_buffer_limit_exceeded] >= 1)
+        } else {
+            fail "Cluster link not freed on exceeding cluster-link-recvbuf-limit (stream error: $stream_err)"
+        }
+        catch {close $sock}
+
+        # The drop releases the link's memory synchronously and the server
+        # stays healthy.
+        assert {[status [Rn 0] mem_cluster_links] < 2048}
+        assert_equal "PONG" [R 0 ping]
+    }
+}

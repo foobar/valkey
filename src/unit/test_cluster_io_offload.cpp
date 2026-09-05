@@ -685,17 +685,28 @@ TEST_F(ClusterIOOffloadTest, DispatchDeferredWhileJobInFlight) {
 
 /* --- Buffer limit and deferred teardown ------------------------------- */
 
-/* 'cluster-link-sendbuf-limit' bounds the send queue only, so a link holding a
- * large receive buffer must survive. */
+/* Send-limit only: receive-buffer eviction requires cluster-link-recvbuf-limit (0 here). */
 TEST_F(ClusterIOOffloadTest, BufferLimitIgnoresRcvbuf) {
     clusterLink *link = makeLink();
     link->send_msg_queue_mem = 8;
     link->rcvbuf_len = 4096;
     server.cluster_link_msg_queue_limit_bytes = 64;
+    server.cluster_link_recvbuf_limit_bytes = 0;
 
     testOnlyFreeClusterLinkOnBufferLimitReached(link);
 
     EXPECT_EQ(server.cluster->stat_cluster_links_buffer_limit_exceeded, 0ULL);
+}
+
+TEST_F(ClusterIOOffloadTest, BufferLimitEvictsOnRcvbuf) {
+    clusterLink *link = makeLink();
+    link->rcvbuf_alloc = 4096;
+    server.cluster_link_recvbuf_limit_bytes = 64;
+
+    testOnlyFreeClusterLinkOnBufferLimitReached(link);
+    releaseLinkOwnership(link);
+
+    EXPECT_EQ(server.cluster->stat_cluster_links_buffer_limit_exceeded, 1ULL);
 }
 
 TEST_F(ClusterIOOffloadTest, BufferLimitCountsSendQueue) {

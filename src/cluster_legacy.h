@@ -47,6 +47,7 @@ typedef enum {
     CLUSTER_IO_BAD_LENGTH,
     CLUSTER_IO_READ_ERROR,
     CLUSTER_IO_EOF,
+    CLUSTER_IO_RCVBUF_LIMIT,
     CLUSTER_IO_WRITE_ERROR,
 } clusterIOResult;
 
@@ -81,8 +82,9 @@ typedef struct clusterLink {
     size_t rcvbuf_alloc_at_dispatch; /* rcvbuf_alloc when read job was dispatched */
 
     /* Async read framing/result */
-    size_t io_complete_bytes;   /* Bytes at the start of rcvbuf framed as complete packets */
-    size_t io_complete_packets; /* Number of complete packets in io_complete_bytes */
+    size_t io_complete_bytes;     /* Bytes at the start of rcvbuf framed as complete packets */
+    size_t io_complete_packets;   /* Number of complete packets in io_complete_bytes */
+    size_t io_rcvbuf_breach_size; /* rcvbuf size that would have crossed cluster-link-recvbuf-limit */
 
     /* Read/write fairness */
     int io_read_deferred; /* Read skipped while a write was in flight; next write dispatch yields */
